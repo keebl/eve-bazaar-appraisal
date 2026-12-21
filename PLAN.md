@@ -1,0 +1,257 @@
+# PLAN — eve-bazaar-appraisal
+
+Status: **draft, waiting for Guus's approval** (2026-12-21). No application code until approved.
+
+Goal: estimate what an EVE Online character is worth on the official Character Bazaar, so
+Guus does not overpay when buying or underprice when selling, and check whether a character
+fits a requirement profile (alliance doctrines). Every component of the value is shown, not
+one number.
+
+After approval this plan is split into the workbench's standard files (handbook 20):
+`docs/PRODUCT.md`, `docs/ARCHITECTURE.md`, `docs/adr/0001-stack.md`, `STATUS.md`, `CLAUDE.md`,
+`README.md`, `SECURITY.md`, and one `specs/<slug>.md` per milestone feature. This file is
+then deleted (git keeps it).
+
+---
+
+## 1. Research findings (verified 2026-12-21)
+
+### 1.1 Skill injectors and extractors
+Source: [EVE University, Skill trading](https://wiki.eveuniversity.org/Skill_trading),
+[CCP, Increased skill injector flexibility](https://www.eveonline.com/article/increased-skill-injector-flexibility-coming-on-may-23rd).
+No change to these numbers found for 2024–2026.
+
+| Total SP of the character (checked per injector, at the moment it is used) | SP per Large Skill Injector |
+|---|---|
+| below 5,000,000 | 500,000 |
+| 5,000,000 – 50,000,000 | 400,000 |
+| 50,000,000 – 80,000,000 | 300,000 |
+| above 80,000,000 | 150,000 |
+
+- Small Skill Injector = 1/5 of a Large (100k / 80k / 60k / 30k).
+- Extraction needs at least 5,500,000 SP; one extractor removes 500,000 SP and yields one Large
+  Skill Injector; a character cannot drop below 5,000,000 SP.
+- Not extractable: Infomorph Psychology, Advanced Infomorph Psychology, Cybernetics,
+  Command Center Upgrades, Interplanetary Consolidation. Prerequisites of trained skills
+  cannot be extracted first (top-down only). Alpha characters may only extract Omega skills.
+- Consequence for the floor: the brief's formula `floor((SP − 5.5M) / 500k)` is an upper
+  bound. The real count also subtracts the SP in the five non-extractable skills. The model
+  computes both and shows the difference.
+
+### 1.2 Market data (ESI)
+- Large Skill Injector (type 40520) and Skill Extractor (type 40519): The Forge,
+  `GET /markets/10000002/orders/?type_id=…`, filtered to Jita 4-4 (location 60003760).
+  Route group `market-order`, limit 12,000 tokens / 15 min, `Expires` about 5 minutes ahead,
+  `ETag` supported.
+- **PLEX (44992) has no orders in The Forge.** PLEX trades on the global PLEX market,
+  region `19000001`. The brief's assumption needs this correction.
+- Live check today (Jita 4-4): Large Skill Injector buy 683.4M / sell 721.9M; Skill
+  Extractor buy 459.1M / sell 478.5M; PLEX buy 5.20M / sell 5.37M.
+- Fees ([EVE University, Trading](https://wiki.eveuniversity.org/Trading#Sales_tax)):
+  sales tax 7.5 % × (1 − 0.11 × Accounting) = 3.375 % at Accounting V; broker fee
+  3 % − 0.3 % × Broker Relations − standings, 1.5 % at BR V with zero standings. Both are
+  settings in the app, defaulting to Accounting V / BR V.
+
+Worked example for the acceptance criterion (50M SP, today's prices, ignoring the
+non-extractable skills): 89 extractions.
+- *Instant* (sell injectors into buy orders, buy extractors from sell orders, sales tax
+  only): 683.4 − 478.5 − 23.1 = 181.8M per extraction → **≈ 16.2B**.
+- *Patient* (sell orders for injectors, buy orders for extractors, sales tax and broker
+  fees on both): 721.9 − 24.4 − 10.8 − 459.1 − 6.9 = 220.7M → **≈ 19.6B**.
+- Injector replacement from zero SP: 10 injectors to 5M + 113 to 50M = 123 Large Skill
+  Injectors → **≈ 84B (buy orders) to 89B (sell orders)**.
+  The gap between floor and replacement is large, which is exactly why comparables matter.
+
+### 1.3 ESI etiquette ([best practices](https://developers.eveonline.com/docs/services/esi/best-practices/), [rate limiting](https://developers.eveonline.com/docs/services/esi/rate-limiting/))
+- Send a user agent with app name/version and contact (email or repo URL). From a browser,
+  Chrome drops `User-Agent`, so we send `X-User-Agent`.
+- Respect `Expires` / `ETag` (a 304 costs 1 token, a 2xx 2, a 4xx 5). Watch
+  `X-Ratelimit-Remaining`; honour `Retry-After` on 429. The legacy error limit (100 non-2xx
+  per minute → 420 on every route) still applies; we stop on `X-ESI-Error-Limit-Remain` low.
+- ESI answers with CORS headers, so the web app can call it directly. All endpoints we need
+  are public (no SSO): `/universe/ids/` (name → id), `/characters/{id}/`,
+  `/characters/{id}/corporationhistory/`, `/corporations/{id}/`, `/alliances/{id}/`,
+  `/markets/{region}/orders/`, `/markets/{region}/history/`.
+
+### 1.4 Static data (ships, skills, requirements)
+CCP now serves the SDE as an API: [sde.evetech.net](https://developers.eveonline.com/docs/services/static-data/)
+(JSONL per table, single records as JSON, ETag, `_changes` table). We do not ship the whole
+SDE: a build-time script extracts a compact `skills.json` and `ships.json` (required skills
+via the dogma attributes requiredSkill1–6 and their levels, skill rank, primary/secondary
+attribute) and commits it with the SDE release id. Re-run when CCP releases.
+
+### 1.5 zKillboard ([API wiki](https://github.com/zKillboard/zKillboard/wiki/API-(Statistics)))
+- `https://zkillboard.com/api/stats/characterID/<id>/`; trailing slash required; CORS enabled.
+- Rules: send `User-Agent` with contact and `Accept-Encoding: gzip`; "do not hammer"; cache
+  locally. No numeric limit published. We fetch at most once per character per hour, only on
+  request. The current docs page (zkillboard.com/api/docs) is rendered client-side and its
+  legal page was unreachable: **verify its terms in a browser before M3**.
+
+### 1.6 Character Bazaar forum (Discourse)
+Sources: [Welcome to the Character Bazaar](https://forums.eveonline.com/t/welcome-to-the-character-bazaar/71/1),
+[EVE University](https://wiki.eveuniversity.org/Character_Bazaar),
+[Character Transfer support article](https://support.eveonline.com/hc/en-us/articles/203465481-Character-Transfer) (updated 2026-03-02).
+- `robots.txt` disallows `/search`, `/admin`, `/my`, RSS and a list of SEO bots, but **not**
+  category or topic `.json` paths. `/c/marketplace/character-bazaar.json` answers 200 with a
+  Discourse `topic_list` (30 per page, title, created/last posted, views, tags). The forum
+  guidelines/ToS page could not be read by the fetcher: **verify in a browser before M4**.
+- Bazaar rules that feed red flags and reminders: the seller pays the transfer fee
+  (currently 20 EUR/USD, card or PayPal); ISK is paid to the character itself, in one
+  payment, ISK only; the thread is opened by the character being sold; proof of SP is an
+  ESI-verified **EVE Skillboard** profile (skillboard.eveisesi.space); the character sits in
+  an NPC corp; wallet, kill rights, jump clone locations and character location must be
+  disclosed; extracting after advertising counts as a scam; the character must be older than
+  14 days; transfer takes 10 hours.
+- Skillboard: its site and robots.txt could not be read by the fetcher. Until we know it
+  allows reading (or offers JSON), the app accepts a **pasted skill list** and only stores
+  the Skillboard link for reference.
+- The Discourse JSON is probably not CORS-enabled for other origins, so the later forum
+  importer runs as a local Node script (`npm run import:bazaar`), not in the browser.
+
+---
+
+## 2. Existing open source: build on or build new?
+
+| Project | What | License | Activity | Fit |
+|---|---|---|---|---|
+| [shughes-uk/EveCharacterSearch](https://github.com/shughes-uk/EveCharacterSearch) | Django scraper/indexer of Bazaar threads | MIT | dead since 2017 | Idea reference only (thread → SP/price); old forum, Python |
+| [pyfa-org/Pyfa](https://github.com/pyfa-org/Pyfa) | Fitting tool, skill requirements, training | GPL-3.0 | active (Dec 2026) | Reference for formulas; GPL, Python: do not copy code |
+| [evemondevteam/evemon](https://github.com/evemondevteam/evemon) | Character/skill planner, skill-plan export format | none stated | last push 2022 | Reference for the EVEMon export format and training-time math |
+| [joaomlneto/jitaspace](https://github.com/joaomlneto/jitaspace) | TS monorepo of EVE tools and datasets | MIT | active | Read for ESI/SDE patterns; too large to depend on |
+| [lgriffin/ESI.ts](https://github.com/lgriffin/ESI.ts) | Typed ESI client | GPL-3.0 | active | Licence is a burden for a few endpoints |
+| [localisprimary/esi](https://github.com/localisprimary/esi) | Generated TS ESI client | **no licence** | active | Cannot be used legally |
+| [VladCocan/FitPilotHQ](https://github.com/VladCocan/FitPilotHQ) | Fit/skill readiness in TS | MIT | 2026-04, 1 star | Look at its "can fly" logic; too small to depend on |
+| [capsuleers-app/capsuleers.fitting-engine](https://github.com/capsuleers-app/capsuleers.fitting-engine) | Pyfa-parity fitting engine in TS | GPL-3.0 | active | Not needed (we check skills, not fits) |
+| Injector calculators (Krylik, nullx27, DevTruce, C4813) | SP/injector math | MIT / none | small | Trivial to write and test ourselves |
+
+**Recommendation: build new, borrow data and specs, not code.** Nothing open source does
+Bazaar appraisal, and the pieces that exist are either GPL, unlicensed, dead or a few dozen
+lines. What we reuse:
+- **CCP's own data**: ESI's OpenAPI spec → typed client generated with
+  `openapi-typescript` + `openapi-fetch` (MIT, small; only the ~8 endpoints we call), and the
+  official SDE API for skills and ships.
+- **Formulas** (training time, injector bands) re-implemented from the published rules, with
+  tests; Pyfa/EVEMon only as a cross-check.
+
+---
+
+## 3. Architecture
+
+Stack (handbook 30): **Expo + TypeScript, Expo Router, web first**. Feature-first layout;
+domain logic is pure TypeScript in `model/`, tested with Vitest without React Native.
+
+```
+src/
+  app/                      routes: /, /appraise, /comparables, /settings (later /doctrines)
+  features/
+    skills/      model/ parser (in-game paste, EVEMon export), SP totals, role tags, can-fly
+                 data/  skills.json, ships.json (generated from SDE)
+    valuation/   model/ extraction floor, injector replacement, comparables band, estimate
+    prices/      data/  ESI market client + cache; model/ best bid/ask, fees
+    checks/      model/ red-flag rules;  data/ ESI character + corp history, zKillboard
+    comparables/ data/  local store; model/ similarity (SP band + role tags)
+  shared/  lib/esi (generated client, user agent, cache, rate-limit guard), errors.ts, i18n/, ui/theme.ts
+scripts/
+  build-sde.ts             fetch SDE tables → compact JSON (with release id)
+  import-bazaar.ts         (M4) Discourse JSON → comparables candidates
+```
+
+- **No backend.** The browser calls ESI and zKillboard directly (both CORS); prices and
+  lookups are cached in local storage with their `Expires`/`ETag`.
+- **Storage:** local only, no telemetry. Handbook default is `expo-sqlite` + Drizzle; on web
+  that runs SQLite in WebAssembly. Decide in the stack ADR (risk in §6); IndexedDB via Dexie
+  is the fallback for web.
+- **State:** TanStack Query for ESI/zKill fetches, component state elsewhere, Zustand only if
+  needed.
+- **Errors:** one `AppError` (kinds: `parse`, `network`, `rateLimited`, `notFound`), one
+  presenter.
+- **i18n:** NL and EN keys from day one; light and dark theme via tokens (handbook 30).
+- **External data is validated** with zod at every boundary (ESI, zKill, pasted text, SDE).
+
+## 4. Data model
+
+```ts
+Skill        { typeId, name, groupName, rank, primaryAttr, secondaryAttr, extractable }
+Ship         { typeId, name, groupName, requiredSkills: { skillTypeId, level }[] }
+SkillSheet   { source: 'paste-ingame' | 'paste-evemon' | 'manual', rawText,
+               skills: { typeId, level, sp? }[], totalSp, unallocatedSp?, parsedAt,
+               unknownLines: string[] }                       // shown, never silently dropped
+Character    { characterId?, name, birthday?, securityStatus?, corporationId?, allianceId?,
+               corpHistory?: { corporationId, startDate, isNpc }[], zkill?: ZkillSummary,
+               fetchedAt }
+PriceQuote   { typeId, regionId, locationId?, bestBuy, bestSell, fetchedAt, expiresAt }
+FeeSettings  { accountingLevel, brokerRelationsLevel, factionStanding, corpStanding }
+Appraisal    { id, character, sheet, prices: PriceQuote[], fees,
+               floor:       { extractions, extractionsUpperBound, instant, patient },
+               replacement: { injectors, iskAtBuy, iskAtSell },
+               comparables: { matches: ComparableId[], low?, median?, high? },
+               roleTags: RoleTag[], premium: { tag, rationale }[],
+               estimate: { low, fair, high, drivers: string[] },
+               flags: RedFlag[], askingPrice?, createdAt }
+Comparable   { id, date, totalSp, roleTags, priceIsk, kind: 'bid' | 'buyout' | 'sale',
+               sourceUrl?, source: 'manual' | 'forum', confirmed: boolean, note? }
+RoleTag      { id, label, rule }        // rule = skills/levels or "can fly any of <ships>"
+RedFlag      { id, severity: 'info' | 'warn' | 'danger', message, evidence }
+```
+
+Role tags are data (a JSON rule file), not code, so adding "can fly Rorqual" is a data change.
+
+### Estimate logic (first version, will be tuned with real comparables)
+- Without comparables: `low = floor.instant`, `fair = floor.patient + premium`,
+  `high = min(replacement.iskAtBuy, fair × 1.5)`; drivers say "no comparables".
+- With ≥ 3 comparables in the same SP band (±15 %) and overlapping role tags: low / fair /
+  high = 25th / median / 75th percentile, clamped to `[floor.instant, replacement.iskAtSell]`.
+- The UI always shows all components and which one set each bound.
+
+### Red-flag rules (MVP)
+- Security status < −2 → danger. Character age < 14 days → danger (cannot be transferred).
+- Corp history: ≥ 3 stints of ≤ 2 days, or only NPC corps for a character older than a year
+  → warn; membership of a corp or alliance on a local "known bad" list → danger (list
+  maintained by Guus, empty at start).
+- Asking price > injector replacement → warn ("cheaper to inject"); asking price
+  < 70 % of the instant floor → danger ("possible scam or misread").
+- Not in an NPC corp now → warn (must be before transfer).
+- Always shown: seller pays the transfer fee; send ISK to the character itself, never to a
+  third party; seller claims (remap, implants, jump clones, standings, assets) are listed as
+  "unverifiable via public data" unless a public source confirms them.
+
+## 5. Milestones
+
+Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR per feature.
+
+| # | Milestone | Content | Done when |
+|---|---|---|---|
+| M0 | Project standard | `CLAUDE.md`, `STATUS.md`, `README.md`, `.gitignore`, `.claude/settings.json`, PRODUCT/ARCHITECTURE/stack ADR from this plan, CI (typecheck, lint, Vitest, gitleaks), Dependabot, Expo skeleton | `project-check` reports no open idea/defined items |
+| M1 | Domain core (no UI) | SDE build script; skill parser (in-game paste, EVEMon); SP/injector/extraction math; fees; role-tag rules; red-flag rules | Unit tests incl. malformed input; the 50M acceptance numbers reproduced from fixture prices |
+| M2 | MVP screens | Paste or name → appraisal page (all components, range with drivers, flags); live prices with timestamps; manual comparables table; settings (skills for fees) | Both acceptance criteria pass in a Playwright test against recorded ESI responses |
+| M3 | Live checks | ESI character + corp history, zKillboard summary, caching and rate-limit guard | Contract tests on recorded responses; 429/420 handled |
+| M4 | Later | Forum comparables importer (local script), doctrine profiles (YAML) + ranking per billion ISK, ESI price history charts, markdown/PDF report | Per spec |
+
+## 6. Risks
+
+- **Skill paste formats**: I have no verified sample of today's in-game skill window copy or
+  an EVEMon export. The parser is built from real samples, so I need them (Q3).
+- **Skillboard** may forbid automated reading; then the user pastes the skill list.
+- **expo-sqlite on web** (WebAssembly, needs special headers for OPFS) can be fragile; the ADR
+  may choose IndexedDB for web.
+- **Comparables are sparse and noisy** (bids ≠ sales); the estimate stays wide until there are
+  enough confirmed sales, and says so.
+- **Price spikes**: injector prices move with patches and events; the M4 history chart helps
+  judge timing.
+
+## 7. Open questions for Guus
+
+1. **Profile: tool or app?** You are the only user. As a `tool` (one line in `STATUS.md`)
+   the workbench skips the product docs and the design round (UX.md, grey prototype, one
+   approval) and we go from M1 straight to working screens. As `app`/`web` (what Expo
+   triggers by default), the design round comes before M2. Recommendation: **tool**, web
+   only, no store release.
+2. **Contact in the ESI/zKillboard user agent**: the repo URL, your EVE character name, or an
+   e-mail address? (The repo is private, so a URL alone does not let CCP reach you.)
+3. **Samples**: please paste one skill list copied from the in-game skill window and, if you
+   use it, one EVEMon export (any character, can be anonymised).
+4. **Fee defaults**: assume Accounting V and Broker Relations V with zero standings, or your
+   trader's real levels?
+5. **Starting point for replacement cost**: from 0 SP, or from what a new Omega character
+   starts with?
+6. **Known-bad list**: do you want to seed it (scam/ganker corps you know of), or start empty?
