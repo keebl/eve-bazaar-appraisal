@@ -1,6 +1,6 @@
 # PLAN — eve-bazaar-appraisal
 
-Status: **draft, waiting for Guus's approval** (2026-12-21). No application code until approved.
+Status: **draft, waiting for Guus's approval** (2026-12-21, skill boards updated 2026-12-22). No application code until approved.
 
 Goal: estimate what an EVE Online character is worth on the official Character Bazaar, so
 Guus does not overpay when buying or underprice when selling, and check whether a character
@@ -98,13 +98,34 @@ Sources: [Welcome to the Character Bazaar](https://forums.eveonline.com/t/welcom
 - Bazaar rules that feed red flags and reminders: the seller pays the transfer fee
   (currently 20 EUR/USD, card or PayPal); ISK is paid to the character itself, in one
   payment, ISK only; the thread is opened by the character being sold; proof of SP is an
-  ESI-verified **EVE Skillboard** profile (skillboard.eveisesi.space); the character sits in
+  ESI-verified skill board; the character sits in
   an NPC corp; wallet, kill rights, jump clone locations and character location must be
   disclosed; extracting after advertising counts as a scam; the character must be older than
   14 days; transfer takes 10 hours.
-- Skillboard: its site and robots.txt could not be read by the fetcher. Until we know it
-  allows reading (or offers JSON), the app accepts a **pasted skill list** and only stores
-  the Skillboard link for reference.
+- **Recommended skill boards are SkillQ and QSNA** (added to the rules by ISD on 2023-12-02,
+  [topic 430154](https://forums.eveonline.com/t/430154); the older eveisesi Skillboard is no
+  longer the one sellers link). Updated 2026-12-22.
+- **SkillQ** ([skillq.net](https://skillq.net), source [squizzlabs/skillq](https://github.com/squizzlabs/skillq),
+  MIT, active, by the zKillboard author). Everything runs in the browser: a share link carries
+  the whole snapshot in the URL fragment (character id, snapshot time, total SP, every skill
+  with its level, optionally the queue, wallet, jump clones with implants, notes) plus a short
+  signature: `sha256("skillq-share-v2|charId|corpId|corpJoinDate|payload")`. So **we can
+  decode a SkillQ link offline, without any request to skillq.net, and verify it against
+  public ESI** (current corp and its join date). A signature that no longer matches means the
+  character changed corp since the snapshot, or the link was edited: a red flag in itself.
+  robots.txt allows reading (`Allow: /`; `ai-train=no`, `use=reference`), and we do not even
+  need to read the site.
+  - Tested on 2026-12-22 with SkillQ's own decoder on two live Bazaar posts:
+    [524171](https://forums.eveonline.com/t/524171) (format 4) decodes to 253 skills and
+    57,316,654 SP, exactly what the post claims, signature valid against ESI; it also shows
+    the character is in a player corp (98694557), which the Bazaar rules forbid during a sale.
+    [518533](https://forums.eveonline.com/t/518533) (format 1, snapshot 2026-09-18) decodes
+    to 322 skills and 137,379,862 SP, but its signature no longer matches ESI.
+- **QSNA** (qsna.eu): robots.txt allows everything with `Crawl-delay: 10`; the site is a
+  JavaScript app, so the skill list sits behind an API we have not looked at, and no terms page
+  was found. Deferred: QSNA links are stored as a reference, and the user pastes the list.
+- So the skill sheet inputs become, in order: **SkillQ link (decoded locally)**, pasted skill
+  list (in-game or EVEMon), manual entry.
 - The Discourse JSON is probably not CORS-enabled for other origins, so the later forum
   importer runs as a local Node script (`npm run import:bazaar`), not in the browser.
 
@@ -123,6 +144,7 @@ Sources: [Welcome to the Character Bazaar](https://forums.eveonline.com/t/welcom
 | [VladCocan/FitPilotHQ](https://github.com/VladCocan/FitPilotHQ) | Fit/skill readiness in TS | MIT | 2026-04, 1 star | Look at its "can fly" logic; too small to depend on |
 | [capsuleers-app/capsuleers.fitting-engine](https://github.com/capsuleers-app/capsuleers.fitting-engine) | Pyfa-parity fitting engine in TS | GPL-3.0 | active | Not needed (we check skills, not fits) |
 | Injector calculators (Krylik, nullx27, DevTruce, C4813) | SP/injector math | MIT / none | small | Trivial to write and test ourselves |
+| [squizzlabs/skillq](https://github.com/squizzlabs/skillq) | Skill board used on the Bazaar; share-link codec, SDE-derived skill data | **MIT** | active (Dec 2026) | **Reuse**: port its share-link decoder (`js/codec.js`, `share-skill-index.js`) to TypeScript with attribution, and test it against its own fixtures |
 
 **Recommendation: build new, borrow data and specs, not code.** Nothing open source does
 Bazaar appraisal, and the pieces that exist are either GPL, unlicensed, dead or a few dozen
@@ -130,6 +152,9 @@ lines. What we reuse:
 - **CCP's own data**: ESI's OpenAPI spec → typed client generated with
   `openapi-typescript` + `openapi-fetch` (MIT, small; only the ~8 endpoints we call), and the
   official SDE API for skills and ships.
+- **SkillQ's share codec** (MIT): ported to TypeScript under `features/skills/data/skillq/`,
+  keeping its licence notice; its append-only skill index is copied as data and updated
+  from upstream.
 - **Formulas** (training time, injector bands) re-implemented from the published rules, with
   tests; Pyfa/EVEMon only as a cross-check.
 
@@ -173,7 +198,8 @@ scripts/
 ```ts
 Skill        { typeId, name, groupName, rank, primaryAttr, secondaryAttr, extractable }
 Ship         { typeId, name, groupName, requiredSkills: { skillTypeId, level }[] }
-SkillSheet   { source: 'paste-ingame' | 'paste-evemon' | 'manual', rawText,
+SkillSheet   { source: 'skillq' | 'paste-ingame' | 'paste-evemon' | 'manual', rawText,
+               skillqSignatureValid?: boolean, snapshotAt?,
                skills: { typeId, level, sp? }[], totalSp, unallocatedSp?, parsedAt,
                unknownLines: string[] }                       // shown, never silently dropped
 Character    { characterId?, name, birthday?, securityStatus?, corporationId?, allianceId?,
@@ -222,7 +248,7 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
 | # | Milestone | Content | Done when |
 |---|---|---|---|
 | M0 | Project standard | `CLAUDE.md`, `STATUS.md`, `README.md`, `.gitignore`, `.claude/settings.json`, PRODUCT/ARCHITECTURE/stack ADR from this plan, CI (typecheck, lint, Vitest, gitleaks), Dependabot, Expo skeleton | `project-check` reports no open idea/defined items |
-| M1 | Domain core (no UI) | SDE build script; skill parser (in-game paste, EVEMon); SP/injector/extraction math; fees; role-tag rules; red-flag rules | Unit tests incl. malformed input; the 50M acceptance numbers reproduced from fixture prices |
+| M1 | Domain core (no UI) | SDE build script; SkillQ link decoder and ESI signature check; skill parser (in-game paste, EVEMon); SP/injector/extraction math; fees; role-tag rules; red-flag rules | Unit tests incl. malformed input; the 50M acceptance numbers reproduced from fixture prices |
 | M2 | MVP screens | Paste or name → appraisal page (all components, range with drivers, flags); live prices with timestamps; manual comparables table; settings (skills for fees) | Both acceptance criteria pass in a Playwright test against recorded ESI responses |
 | M3 | Live checks | ESI character + corp history, zKillboard summary, caching and rate-limit guard | Contract tests on recorded responses; 429/420 handled |
 | M4 | Later | Forum comparables importer (local script), doctrine profiles (YAML) + ranking per billion ISK, ESI price history charts, markdown/PDF report | Per spec |
@@ -230,8 +256,10 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
 ## 6. Risks
 
 - **Skill paste formats**: I have no verified sample of today's in-game skill window copy or
-  an EVEMon export. The parser is built from real samples, so I need them (Q3).
-- **Skillboard** may forbid automated reading; then the user pastes the skill list.
+  an EVEMon export. SkillQ links cover most Bazaar posts, so this matters less now (Q3).
+- **SkillQ format changes**: its share format has had four versions; we pin the ported
+  decoder to upstream's fixtures and add a test per version. A link we cannot decode falls
+  back to paste.
 - **expo-sqlite on web** (WebAssembly, needs special headers for OPFS) can be fragile; the ADR
   may choose IndexedDB for web.
 - **Comparables are sparse and noisy** (bids ≠ sales); the estimate stays wide until there are
@@ -248,8 +276,9 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
    only, no store release.
 2. **Contact in the ESI/zKillboard user agent**: the repo URL, your EVE character name, or an
    e-mail address? (The repo is private, so a URL alone does not let CCP reach you.)
-3. **Samples**: please paste one skill list copied from the in-game skill window and, if you
-   use it, one EVEMon export (any character, can be anonymised).
+3. **Samples**: two real SkillQ lists are decoded and saved (§1.6), so this is no longer
+   blocking. For the paste fallback I still want one list copied from the in-game skill
+   window; it can wait until M1.
 4. **Fee defaults**: assume Accounting V and Broker Relations V with zero standings, or your
    trader's real levels?
 5. **Starting point for replacement cost**: from 0 SP, or from what a new Omega character
