@@ -1,6 +1,10 @@
 # PLAN — eve-bazaar-appraisal
 
-Status: **draft, waiting for Guus's approval** (2026-12-21, skill boards updated 2026-12-22). No application code until approved.
+Status: **draft, waiting for Guus's approval** (2026-12-21; skill boards 2026-12-22; search and price scoring moved into the MVP 2026-12-26). No application code until approved.
+
+Main use (Guus, 2026-12-26): **give a search request** (for example SP range, budget, roles or
+ships it must fly) and get the **current Bazaar listings that match, ranked by how good their
+price is**. Appraising a single character is the engine under that ranking.
 
 Goal: estimate what an EVE Online character is worth on the official Character Bazaar, so
 Guus does not overpay when buying or underprice when selling, and check whether a character
@@ -175,14 +179,20 @@ src/
     prices/      data/  ESI market client + cache; model/ best bid/ask, fees
     checks/      model/ red-flag rules;  data/ ESI character + corp history, zKillboard
     comparables/ data/  local store; model/ similarity (SP band + role tags)
+    listings/    model/ post parser (SP, start bid, buyout, highest bid, status, disclosures)
+                 data/  listings.json reader (written by the collector)
+    search/      model/ search request, filter, price score, ranking with reasons
   shared/  lib/esi (generated client, user agent, cache, rate-limit guard), errors.ts, i18n/, ui/theme.ts
+collector/                 Node + TypeScript, shares features/*/model with the app
+  collect.ts               Bazaar JSON → listings.json (+ closed topics → comparables.json)
 scripts/
   build-sde.ts             fetch SDE tables → compact JSON (with release id)
-  import-bazaar.ts         (M4) Discourse JSON → comparables candidates
 ```
 
-- **No backend.** The browser calls ESI and zKillboard directly (both CORS); prices and
-  lookups are cached in local storage with their `Expires`/`ETag`.
+- **The browser calls ESI and zKillboard directly** (both CORS); prices and lookups are
+  cached locally with their `Expires`/`ETag`.
+- **The forum is read by a collector, not by the browser** (Discourse very likely sends no
+  CORS header for our origin; to be confirmed in M0). See §3.1.
 - **Storage:** local only, no telemetry. Handbook default is `expo-sqlite` + Drizzle; on web
   that runs SQLite in WebAssembly. Decide in the stack ADR (risk in §6); IndexedDB via Dexie
   is the fallback for web.
@@ -192,6 +202,51 @@ scripts/
   presenter.
 - **i18n:** NL and EN keys from day one; light and dark theme via tokens (handbook 30).
 - **External data is validated** with zod at every boundary (ESI, zKill, pasted text, SDE).
+
+### 3.1 Search and price scoring (MVP)
+
+**Flow.** Collector (on a schedule) → `listings.json` → app filters it with the search
+request → each match gets an appraisal → ranked list with a score and the reasons.
+
+**Collector**, a small Node job, run by a scheduled GitHub Actions workflow (every 3 hours,
+about 1 minute per run, so about 240 Actions minutes a month) and runnable by hand:
+1. Read `/c/marketplace/character-bazaar.json` (and the next pages while topics are newer
+   than the last run). Paths allowed by robots.txt; one request every 3 seconds; ETag /
+   If-Modified-Since; user agent with contact.
+2. For each new or changed topic, read `/t/<id>.json`: the first post (claims, prices, skill
+   board link) and the replies (bids). Never post, never log in.
+3. Decode a SkillQ link locally and verify its signature with ESI (§1.6). QSNA or no link:
+   the listing keeps the claimed SP only and is marked "skills not verified".
+4. ESI per character: age, security status, corp history (the red flags of §4).
+5. Write `listings.json` (open topics) and `comparables.json` (closed topics whose title
+   shows a sale, per Bazaar rule F.1; marked `confirmed: false` until checked), each with
+   the time of the run.
+
+**Search request** (form in the app, and as a JSON file so it can be saved and reused):
+SP range, maximum price, required role tags (e.g. "Jump Freighter", "max trade"), ships or
+doctrine it must fly now, minimum character age, exclude red flags of level `danger`,
+"only verified skill lists".
+
+**Price score** per listing:
+- Price used: the buyout if there is one, otherwise the highest bid seen, otherwise the
+  starting bid (shown which one).
+- `score = fair estimate / price`. Above 1 means cheaper than our fair value. The fair
+  estimate is §4's estimate (floor + premium, tuned by comparables).
+- Also shown per listing: price as % of the extraction floor and of injector replacement,
+  "ISK per useful SP" (only SP in skills the search asks for), and the skills still missing
+  with injector cost to close the gap.
+- Red flags lower the rank: `danger` goes to the bottom (or out with the filter), `warn`
+  is shown next to the score. An unverified skill list never scores above a verified one with
+  the same numbers.
+- Every score comes with its reasons ("buyout 45B = 2.3 × floor, 0.6 × fair; JF V and
+  Rorqual; no flags").
+
+**Where `listings.json` lives** is open question 7: the app must be able to read it, and a
+private repo's files are not readable without a token.
+
+**Until the app exists** I can run the same steps by hand in a thread: you give a search
+request, I read the current Bazaar listings, decode the SkillQ links and score them. That
+also gives us real test data for the parser.
 
 ## 4. Data model
 
@@ -216,6 +271,16 @@ Appraisal    { id, character, sheet, prices: PriceQuote[], fees,
                flags: RedFlag[], askingPrice?, createdAt }
 Comparable   { id, date, totalSp, roleTags, priceIsk, kind: 'bid' | 'buyout' | 'sale',
                sourceUrl?, source: 'manual' | 'forum', confirmed: boolean, note? }
+Listing      { topicId, url, title, openedAt, lastPostAt, status: 'open' | 'sold' | 'closed',
+               characterName, characterId?, claimedSp?, verifiedSp?, skillBoard:
+               'skillq' | 'qsna' | 'other' | 'none', skillqSignatureValid?, startBid?,
+               buyout?, highestBid?, disclosures: { wallet?, killRights?, jumpClones?,
+               location? }, flags: RedFlag[], collectedAt }
+SearchRequest{ name, spMin?, spMax?, maxPrice?, roleTags: string[], mustFly: string[],
+               minAgeDays?, excludeDanger: boolean, verifiedOnly: boolean }
+ScoredListing{ listing, appraisal, priceUsed: { kind: 'buyout' | 'bid' | 'start', isk },
+               score, pctOfFloor, pctOfReplacement, iskPerUsefulSp?, missing:
+               { skillTypeId, level, injectorIsk }[], reasons: string[] }
 RoleTag      { id, label, rule }        // rule = skills/levels or "can fly any of <ships>"
 RedFlag      { id, severity: 'info' | 'warn' | 'danger', message, evidence }
 ```
@@ -248,10 +313,11 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
 | # | Milestone | Content | Done when |
 |---|---|---|---|
 | M0 | Project standard | `CLAUDE.md`, `STATUS.md`, `README.md`, `.gitignore`, `.claude/settings.json`, PRODUCT/ARCHITECTURE/stack ADR from this plan, CI (typecheck, lint, Vitest, gitleaks), Dependabot, Expo skeleton | `project-check` reports no open idea/defined items |
-| M1 | Domain core (no UI) | SDE build script; SkillQ link decoder and ESI signature check; skill parser (in-game paste, EVEMon); SP/injector/extraction math; fees; role-tag rules; red-flag rules | Unit tests incl. malformed input; the 50M acceptance numbers reproduced from fixture prices |
-| M2 | MVP screens | Paste or name → appraisal page (all components, range with drivers, flags); live prices with timestamps; manual comparables table; settings (skills for fees) | Both acceptance criteria pass in a Playwright test against recorded ESI responses |
-| M3 | Live checks | ESI character + corp history, zKillboard summary, caching and rate-limit guard | Contract tests on recorded responses; 429/420 handled |
-| M4 | Later | Forum comparables importer (local script), doctrine profiles (YAML) + ranking per billion ISK, ESI price history charts, markdown/PDF report | Per spec |
+| M1 | Domain core (no UI) | SDE build script; price score and ranking; SkillQ link decoder and ESI signature check; skill parser (in-game paste, EVEMon); SP/injector/extraction math; fees; role-tag rules; red-flag rules | Unit tests incl. malformed input; the 50M acceptance numbers reproduced from fixture prices |
+| M2 | Collector | Listing post parser (SP, start bid, buyout, bids, status, disclosures); collector job with robots/rate/ETag; ESI checks per character; `listings.json` + `comparables.json`; scheduled workflow | Parser tests on 10+ recorded real topics (incl. cancelled, sold, no link, QSNA); a dry run on the live forum within the rate limit |
+| M3 | MVP screens | **Search form → ranked listings with score and reasons**; listing detail = full appraisal (all components, range, flags); single appraisal by SkillQ link, paste or name; live prices with timestamps; comparables table (collected + manual, editable); settings | Both acceptance criteria pass; a saved search ranks recorded listings in the expected order (Playwright on recorded data) |
+| M4 | Live checks | zKillboard summary per listing, caching and rate-limit guard in the app | Contract tests on recorded responses; 429/420 handled |
+| M5 | Later | Doctrine profiles (YAML) and "value per billion ISK" for a doctrine, ESI price history charts, markdown/PDF report, QSNA decoding (if allowed), notification when a new match appears | Per spec |
 
 ## 6. Risks
 
@@ -266,6 +332,12 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
   enough confirmed sales, and says so.
 - **Price spikes**: injector prices move with patches and events; the M4 history chart helps
   judge timing.
+
+- **Forum terms**: the forum's guidelines page could not be read automatically; I check it
+  in a browser before the collector runs on a schedule (M2). If automated reading is not
+  allowed, the collector stops and search falls back to links you paste.
+- **Bid parsing**: bids are free text in replies ("45b", "bid 45 bil", "45.000.000.000");
+  the parser shows the raw line next to the number, and a bid it cannot read is not used.
 
 ## 7. Open questions for Guus
 
@@ -284,3 +356,13 @@ Every milestone ends with tests green (output shown), `STATUS.md` updated, a PR 
 5. **Starting point for replacement cost**: from 0 SP, or from what a new Omega character
    starts with?
 6. **Known-bad list**: do you want to seed it (scam/ganker corps you know of), or start empty?
+7. **Where does the collector put `listings.json`?** It is public forum data, but the app
+   must read it.
+   - (a) A separate **public** repo `eve-bazaar-data` with GitHub Pages: free, and public
+     repos get unlimited Actions minutes. Cost: the data (and the collector) are public.
+   - (b) This private repo, and the app reads the file with a read-only GitHub token you
+     create: nothing public, about 240 Actions minutes a month from your free 2,000.
+   - (c) Vercel cron + storage: one more service and account to watch (cost guard).
+   Recommendation: **(b)** to start, because it needs nothing public and no new service.
+8. **First search request**: which SP range, maximum price and roles or ships? (Also asked
+   in the project chat.)
